@@ -533,6 +533,6 @@ export const getThumbnail = async (req, res, next) => {
   } catch (error) {
     console.error("Dropbox getThumbnail failed, falling back to redirect:", error.response?.data || error);
     // Fallback: redirect to direct viewFile using req.query.path to avoid block-scoping ReferenceError
-    res.redirect(`/api/dropbox/view?path=${encodeURIComponent(req.query.path || "")}`);
+    res.redirect(`/api/dropbox/view?path=${encodeURIComponent(req.query.path || "")}&token=${req.query.token || ""}`);
   }
 };
