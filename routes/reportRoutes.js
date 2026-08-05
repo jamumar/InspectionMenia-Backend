@@ -1,4 +1,5 @@
 import express from "express";
+import { requireAuth } from "../middleware/auth.js";
 import {
   getReports,
   getReportById,
@@ -10,6 +11,9 @@ import {
 import { validateReport } from "../middleware/validator.js";
 
 const router = express.Router();
+
+// Globally enforce authentication for all report operations
+router.use(requireAuth);
 
 // Base routes for /api/reports
 router.route("/")

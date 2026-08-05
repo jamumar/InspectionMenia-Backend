@@ -1,75 +1,5 @@
 import { db, auth } from "../config/firebase.js";
 
-// In-Memory fallback databases for Mock Mode
-let mockUsers = [
-  {
-    uid: "mock_user_1",
-    name: "Ava Thompson",
-    email: "ava@company.com",
-    role: "Admin",
-    status: "Active",
-    lastLogin: "2 hours ago",
-    access: "Full access",
-    permissions: ["view_reports", "manage_users"],
-    organization: "InspectSafe UK Ltd",
-    phone: "+44 (20) 7946 0192",
-    location: "London, United Kingdom"
-  },
-  {
-    uid: "mock_user_2",
-    name: "Marcus Lee",
-    email: "marcus@company.com",
-    role: "Manager",
-    status: "Pending",
-    lastLogin: "Yesterday",
-    access: "Scoped access",
-    permissions: ["view_reports"],
-    organization: "InspectSafe UK Ltd",
-    phone: "+44 (20) 7946 0194",
-    location: "London, United Kingdom"
-  },
-  {
-    uid: "mock_user_3",
-    name: "Sofia Patel",
-    email: "sofia@company.com",
-    role: "Analyst",
-    status: "Suspended",
-    lastLogin: "3 days ago",
-    access: "Restricted",
-    permissions: [],
-    organization: "InspectSafe UK Ltd",
-    phone: "+44 (20) 7946 0196",
-    location: "London, United Kingdom"
-  }
-];
-
-let mockPasswordRequests = [
-  {
-    id: "req_1",
-    name: "Ava Collins",
-    email: "ava.collins@northstar.com",
-    timestamp: "Today, 08:42 AM",
-    status: "Pending",
-    avatar: "AC"
-  },
-  {
-    id: "req_2",
-    name: "Jordan Miller",
-    email: "jordan.miller@acme.io",
-    timestamp: "Today, 07:18 AM",
-    status: "Resolved",
-    avatar: "JM"
-  },
-  {
-    id: "req_3",
-    name: "Sophia Reed",
-    email: "sophia.reed@studio.dev",
-    timestamp: "Yesterday, 11:05 PM",
-    status: "Expired",
-    avatar: "SR"
-  }
-];
-
 // Helper: check if Firestore is available
 const isDbActive = () => !!db;
 
@@ -77,7 +7,7 @@ const isDbActive = () => !!db;
 export const getUsers = async (req, res) => {
   try {
     if (!isDbActive()) {
-      return res.json(mockUsers);
+      return res.status(500).json({ error: "Database not configured on server." });
     }
 
     const snapshot = await db.collection("users").get();
@@ -101,6 +31,10 @@ export const createUser = async (req, res) => {
       return res.status(400).json({ error: "Email and password are required." });
     }
 
+    if (!isDbActive() || !auth) {
+      return res.status(500).json({ error: "Firebase Authentication or Firestore database is not configured." });
+    }
+
     const userData = {
       name: name || email.split("@")[0],
       email,
@@ -114,17 +48,6 @@ export const createUser = async (req, res) => {
       location: location || "",
       photoURL: ""
     };
-
-    if (!isDbActive()) {
-      const mockUid = `mock_user_${Date.now()}`;
-      const newMockUser = { uid: mockUid, ...userData };
-      mockUsers.push(newMockUser);
-      return res.status(201).json(newMockUser);
-    }
-
-    if (!auth) {
-      return res.status(500).json({ error: "Firebase Authentication SDK is not configured." });
-    }
 
     // Create user in Firebase Auth
     const userRecord = await auth.createUser({
@@ -150,6 +73,10 @@ export const updateUser = async (req, res) => {
     const { uid } = req.params;
     const { name, role, status, permissions, phone, location, organization } = req.body;
 
+    if (!isDbActive()) {
+      return res.status(500).json({ error: "Database not configured on server." });
+    }
+
     const updateFields = {};
     if (name !== undefined) updateFields.name = name;
     if (role !== undefined) {
@@ -161,13 +88,6 @@ export const updateUser = async (req, res) => {
     if (phone !== undefined) updateFields.phone = phone;
     if (location !== undefined) updateFields.location = location;
     if (organization !== undefined) updateFields.organization = organization;
-
-    if (!isDbActive()) {
-      const idx = mockUsers.findIndex((u) => u.uid === uid);
-      if (idx === -1) return res.status(404).json({ error: "User not found" });
-      mockUsers[idx] = { ...mockUsers[idx], ...updateFields };
-      return res.json(mockUsers[idx]);
-    }
 
     const userDocRef = db.collection("users").doc(uid);
     await userDocRef.set(updateFields, { merge: true });
@@ -199,12 +119,8 @@ export const updateUserPassword = async (req, res) => {
       return res.status(400).json({ error: "Password must be at least 6 characters long." });
     }
 
-    if (!isDbActive()) {
-      return res.json({ message: "Password updated successfully (Mock)" });
-    }
-
-    if (!auth) {
-      return res.status(500).json({ error: "Firebase Authentication SDK is not configured." });
+    if (!isDbActive() || !auth) {
+      return res.status(500).json({ error: "Firebase Authentication or Firestore database is not configured." });
     }
 
     let targetUid = uid;
@@ -232,10 +148,7 @@ export const deleteUser = async (req, res) => {
     const { uid } = req.params;
 
     if (!isDbActive()) {
-      const idx = mockUsers.findIndex((u) => u.uid === uid);
-      if (idx === -1) return res.status(404).json({ error: "User not found" });
-      mockUsers.splice(idx, 1);
-      return res.json({ message: "User deleted successfully (Mock)" });
+      return res.status(500).json({ error: "Database not configured on server." });
     }
 
     // Delete from Firestore
@@ -266,7 +179,7 @@ export const deleteUser = async (req, res) => {
 export const getPasswordRequests = async (req, res) => {
   try {
     if (!isDbActive()) {
-      return res.json(mockPasswordRequests);
+      return res.status(500).json({ error: "Database not configured on server." });
     }
 
     const snapshot = await db.collection("passwordRequests").orderBy("createdAt", "desc").get();
@@ -291,10 +204,7 @@ export const resolvePasswordRequest = async (req, res) => {
     }
 
     if (!isDbActive()) {
-      const idx = mockPasswordRequests.findIndex((r) => r.id === requestId);
-      if (idx === -1) return res.status(404).json({ error: "Request not found" });
-      mockPasswordRequests[idx].status = action;
-      return res.json(mockPasswordRequests[idx]);
+      return res.status(500).json({ error: "Database not configured on server." });
     }
 
     const docRef = db.collection("passwordRequests").doc(requestId);
@@ -307,7 +217,6 @@ export const resolvePasswordRequest = async (req, res) => {
 
     // If resetting password and password is provided, perform auth reset
     if (action === "Resolved" && newPassword && auth) {
-      // Find the user email matching request
       try {
         const userRecord = await auth.getUserByEmail(reqData.email);
         await auth.updateUser(userRecord.uid, { password: newPassword });
