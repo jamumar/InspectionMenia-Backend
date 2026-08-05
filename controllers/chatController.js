@@ -3,6 +3,50 @@ import { mockChatHistory, mockPromptResponses } from "../models/mockData.js";
 
 let chatHistory = [...mockChatHistory];
 
+// Helper to query Claude with automatic downgrade fallback if model is not found/authorized
+async function callClaudeWithFallback(payload, apiKey) {
+  const { model, max_tokens, system, messages } = payload;
+  
+  try {
+    const response = await axios.post(
+      "https://api.anthropic.com/v1/messages",
+      { model, max_tokens, system, messages },
+      {
+        headers: {
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json"
+        }
+      }
+    );
+    return response;
+  } catch (err) {
+    const errType = err.response?.data?.error?.type;
+    const errMsg = err.response?.data?.error?.message;
+    
+    if (errType === "not_found_error" && model === "claude-sonnet-5") {
+      console.warn(`Model ${model} not found/authorized. Retrying request using claude-sonnet-4-6...`);
+      return axios.post(
+        "https://api.anthropic.com/v1/messages",
+        {
+          model: "claude-sonnet-4-6",
+          max_tokens,
+          system,
+          messages
+        },
+        {
+          headers: {
+            "x-api-key": apiKey,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json"
+          }
+        }
+      );
+    }
+    throw err;
+  }
+}
+
 /**
  * @desc    Get chat logs
  * @route   GET /api/chat
@@ -104,21 +148,14 @@ The draft fields in this section are currently:
       });
     }
 
-    const response = await axios.post(
-      "https://api.anthropic.com/v1/messages",
+    const response = await callClaudeWithFallback(
       {
-        model: "claude-3-5-sonnet-latest",
+        model: "claude-sonnet-5",
         max_tokens: 1000,
         system: systemPrompt,
         messages: formattedMessages
       },
-      {
-        headers: {
-          "x-api-key": apiKey,
-          "anthropic-version": "2023-06-01",
-          "content-type": "application/json"
-        }
-      }
+      apiKey
     );
 
     const replyText = response.data.content[0].text;
@@ -254,10 +291,9 @@ You must respond with ONLY a valid, raw JSON object with the following keys, con
       text: textPrompt
     });
 
-    const response = await axios.post(
-      "https://api.anthropic.com/v1/messages",
+    const response = await callClaudeWithFallback(
       {
-        model: "claude-3-5-sonnet-latest",
+        model: "claude-sonnet-5",
         max_tokens: 1500,
         messages: [
           {
@@ -266,13 +302,7 @@ You must respond with ONLY a valid, raw JSON object with the following keys, con
           }
         ]
       },
-      {
-        headers: {
-          "x-api-key": apiKey,
-          "anthropic-version": "2023-06-01",
-          "content-type": "application/json"
-        }
-      }
+      apiKey
     );
 
     const responseText = response.data.content[0].text;
