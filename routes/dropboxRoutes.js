@@ -7,6 +7,7 @@ import {
   disconnect,
   viewFile,
   getThumbnail,
+  getLatestLogin
 } from "../controllers/dropboxController.js";
 import { requireAuth } from "../middleware/auth.js";
 
@@ -17,6 +18,9 @@ router.get("/auth/dropbox", redirectToDropbox);
 
 // OAuth Callback Handler (Dropbox redirects here)
 router.get("/auth/dropbox/callback", handleCallback);
+
+// Polling endpoint for desktop app after external browser login
+router.get("/api/dropbox/latest-login", getLatestLogin);
 
 // Retrieve connected status (Protected)
 router.get("/api/dropbox/me", requireAuth, getCurrentConnection);

@@ -1,11 +1,11 @@
-import { db, auth } from "../config/firebase.js";
+import { sqliteDb, hashPassword } from "../config/sqliteDb.js";
 
 // Helper to get default profile fields
 const getDefaultProfile = (uid, email, displayName) => ({
   uid,
   name: displayName || (email ? email.split("@")[0] : "Inspector"),
   email: email || "inspector@inspectsafe.ai",
-  role: email === "umar2491812@gmail.com" ? "Admin" : "Senior RICS Chartered Surveyor",
+  role: "Senior RICS Chartered Surveyor",
   organization: "InspectSafe UK Ltd",
   phone: "+44 (20) 7946 0192",
   location: "London, United Kingdom",
@@ -16,31 +16,27 @@ const getDefaultProfile = (uid, email, displayName) => ({
 export const getUserProfile = async (req, res) => {
   try {
     const uid = req.user.uid;
-    const email = req.user.email;
-    const displayName = req.user.name;
+    
+    const user = sqliteDb.prepare("SELECT * FROM users WHERE uid = ?").get(uid);
 
-    if (!db) {
-      // Mock mode fallback
-      return res.json(getDefaultProfile(uid, email, displayName));
-    }
-
-    const userDocRef = db.collection("users").doc(uid);
-    const docSnapshot = await userDocRef.get();
-
-    if (!docSnapshot.exists) {
-      const defaultProfile = getDefaultProfile(uid, email, displayName);
-      await userDocRef.set(defaultProfile);
+    if (!user) {
+      const defaultProfile = getDefaultProfile(uid, req.user.email, req.user.name);
       return res.json(defaultProfile);
     }
 
-    const data = docSnapshot.data();
-    if (email === "umar2491812@gmail.com" && data.role !== "Admin") {
-      data.role = "Admin";
-      data.access = "Full access";
-      await userDocRef.update({ role: "Admin", access: "Full access" });
-      console.log(`Proactively promoted existing user ${email} to Admin in database.`);
-    }
-    return res.json(data);
+    return res.json({
+      uid: user.uid,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      organization: user.organization,
+      phone: user.phone,
+      location: user.location,
+      photoURL: user.photo_url || "",
+      status: user.status,
+      access: user.access,
+      permissions: JSON.parse(user.permissions || "[]")
+    });
   } catch (error) {
     console.error("Error fetching user profile:", error);
     res.status(500).json({ error: "Failed to fetch user profile details" });
@@ -53,32 +49,34 @@ export const updateUserProfile = async (req, res) => {
     const uid = req.user.uid;
     const { name, phone, location, role, organization } = req.body;
 
-    const updatedFields = {};
-    if (name !== undefined) updatedFields.name = name;
-    if (phone !== undefined) updatedFields.phone = phone;
-    if (location !== undefined) updatedFields.location = location;
-    if (role !== undefined) updatedFields.role = role;
-    if (organization !== undefined) updatedFields.organization = organization;
+    const updates = [];
+    const values = [];
 
-    if (!db) {
-      // Mock mode success fallback
-      return res.json({ message: "Profile updated successfully (Mock)", updated: updatedFields });
+    if (name !== undefined) { updates.push("name = ?"); values.push(name); }
+    if (phone !== undefined) { updates.push("phone = ?"); values.push(phone); }
+    if (location !== undefined) { updates.push("location = ?"); values.push(location); }
+    if (role !== undefined) { updates.push("role = ?"); values.push(role); }
+    if (organization !== undefined) { updates.push("organization = ?"); values.push(organization); }
+
+    if (updates.length > 0) {
+      updates.push("updated_at = datetime('now')");
+      values.push(uid);
+      sqliteDb.prepare(`UPDATE users SET ${updates.join(", ")} WHERE uid = ?`).run(...values);
     }
 
-    const userDocRef = db.collection("users").doc(uid);
-    await userDocRef.set(updatedFields, { merge: true });
-
-    // Also update Firebase Auth displayName if changed
-    if (name && auth) {
-      try {
-        await auth.updateUser(uid, { displayName: name });
-      } catch (authErr) {
-        console.warn("Failed to sync displayName with Firebase Auth:", authErr);
-      }
-    }
-
-    const docSnapshot = await userDocRef.get();
-    return res.json(docSnapshot.data());
+    const user = sqliteDb.prepare("SELECT * FROM users WHERE uid = ?").get(uid);
+    return res.json({
+      uid: user.uid,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      organization: user.organization,
+      phone: user.phone,
+      location: user.location,
+      photoURL: user.photo_url || "",
+      status: user.status,
+      access: user.access,
+    });
   } catch (error) {
     console.error("Error updating user profile:", error);
     res.status(500).json({ error: "Failed to update user profile details" });
@@ -95,13 +93,8 @@ export const uploadAvatar = async (req, res) => {
       return res.status(400).json({ error: "No avatar image data provided." });
     }
 
-    if (!db) {
-      // Mock mode success fallback
-      return res.json({ photoURL: avatarData });
-    }
-
-    const userDocRef = db.collection("users").doc(uid);
-    await userDocRef.update({ photoURL: avatarData });
+    sqliteDb.prepare("UPDATE users SET photo_url = ?, updated_at = datetime('now') WHERE uid = ?")
+      .run(avatarData, uid);
 
     return res.json({ photoURL: avatarData });
   } catch (error) {
@@ -113,12 +106,15 @@ export const uploadAvatar = async (req, res) => {
 // POST /api/user/forgot-password (Public)
 export const submitForgotPasswordRequest = async (req, res) => {
   try {
-    const { email } = req.body;
+    let { email } = req.body;
     if (!email) {
       return res.status(400).json({ error: "Email is required." });
     }
 
-    const name = email.split("@")[0];
+    const cleanEmail = email.toLowerCase().trim();
+    // Look up if user already exists to use their real display name
+    const existingUser = sqliteDb.prepare("SELECT name FROM users WHERE LOWER(TRIM(email)) = ?").get(cleanEmail);
+    const name = existingUser?.name || cleanEmail.split("@")[0];
     const avatar = name.substring(0, 2).toUpperCase();
     
     const now = new Date();
@@ -126,20 +122,41 @@ export const submitForgotPasswordRequest = async (req, res) => {
     const dateStr = now.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
     const timestampStr = `${dateStr}, ${timeStr}`;
 
+    // Check if there is already a Pending request for this email
+    const existingReq = sqliteDb.prepare("SELECT id FROM password_requests WHERE LOWER(TRIM(email)) = ? AND status = 'Pending'").get(cleanEmail);
+    if (existingReq) {
+      sqliteDb.prepare("UPDATE password_requests SET timestamp = ?, created_at = ? WHERE id = ?")
+        .run(timestampStr, now.toISOString(), existingReq.id);
+      return res.json({
+        message: "Password reset request updated successfully.",
+        request: {
+          id: existingReq.id,
+          name,
+          email: cleanEmail,
+          timestamp: timestampStr,
+          status: "Pending",
+          avatar,
+          createdAt: now.toISOString()
+        }
+      });
+    }
+
+    const id = `req_${Date.now()}`;
     const requestData = {
+      id,
       name,
-      email,
+      email: cleanEmail,
       timestamp: timestampStr,
       status: "Pending",
       avatar,
       createdAt: now.toISOString()
     };
 
-    if (!db) {
-      return res.json({ message: "Password reset request submitted (Mock).", request: requestData });
-    }
+    sqliteDb.prepare(`
+      INSERT INTO password_requests (id, name, email, timestamp, status, avatar, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, name, cleanEmail, timestampStr, "Pending", avatar, now.toISOString());
 
-    await db.collection("passwordRequests").add(requestData);
     return res.json({ message: "Password reset request submitted successfully.", request: requestData });
   } catch (error) {
     console.error("Error submitting forgot password request:", error);

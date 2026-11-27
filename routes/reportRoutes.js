@@ -6,7 +6,8 @@ import {
   createReport,
   updateReport,
   deleteReport,
-  updateReportSection
+  updateReportSection,
+  openInWord
 } from "../controllers/reportController.js";
 import { validateReport } from "../middleware/validator.js";
 
@@ -28,4 +29,8 @@ router.route("/:id")
 // Update specific section
 router.put("/:id/sections/:sectionId", updateReportSection);
 
+// Open in MS Word
+router.post("/:id/open-word", openInWord);
+
 export default router;
+

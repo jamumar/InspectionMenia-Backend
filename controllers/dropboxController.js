@@ -1,11 +1,12 @@
 import axios from "axios";
 import crypto from "crypto";
-import { db, auth } from "../config/firebase.js";
+import { sqliteDb, generateId, hashPassword } from "../config/sqliteDb.js";
+import { createSessionToken } from "../middleware/auth.js";
 
 const ALGORITHM = "aes-256-cbc";
 
-// Local in-memory store for fallback in development when Firestore is not configured
-const mockConnectionsDb = {};
+// In-memory holder for completed browser-based Dropbox login
+let latestDropboxLogin = null;
 
 // optimized cache configurations
 const directoryCache = new Map();
@@ -58,13 +59,36 @@ const decrypt = (encryptedText) => {
   return decrypted;
 };
 
+// Helper: Get active Dropbox configuration (prioritizes local SQLite settings over .env)
+const getDropboxConfig = () => {
+  let appKey = process.env.DROPBOX_APP_KEY || "mock_key";
+  let appSecret = process.env.DROPBOX_APP_SECRET || "mock_secret";
+  let redirectUri = process.env.DROPBOX_REDIRECT_URI || "http://localhost:5000/auth/dropbox/callback";
+
+  try {
+    const keyRow = sqliteDb.prepare("SELECT value FROM app_settings WHERE key = 'dropbox_app_key'").get();
+    if (keyRow?.value && keyRow.value.trim()) appKey = keyRow.value.trim();
+
+    const secretRow = sqliteDb.prepare("SELECT value FROM app_settings WHERE key = 'dropbox_app_secret'").get();
+    if (secretRow?.value && secretRow.value.trim()) appSecret = secretRow.value.trim();
+
+    const uriRow = sqliteDb.prepare("SELECT value FROM app_settings WHERE key = 'dropbox_redirect_uri'").get();
+    if (uriRow?.value && uriRow.value.trim()) redirectUri = uriRow.value.trim();
+  } catch (err) {
+    // fallback
+  }
+
+  return { appKey, appSecret, redirectUri };
+};
+
 // Helper: Swap refresh token for access token
 const getAccessToken = async (refreshToken) => {
+  const { appKey, appSecret } = getDropboxConfig();
   const params = new URLSearchParams();
   params.append("refresh_token", refreshToken);
   params.append("grant_type", "refresh_token");
-  params.append("client_id", process.env.DROPBOX_APP_KEY || "mock_key");
-  params.append("client_secret", process.env.DROPBOX_APP_SECRET || "mock_secret");
+  params.append("client_id", appKey);
+  params.append("client_secret", appSecret);
 
   const response = await axios.post("https://api.dropboxapi.com/oauth2/token", params, {
     headers: {
@@ -97,8 +121,7 @@ export const redirectToDropbox = async (req, res, next) => {
     // Encrypt the state object to avoid CSRF and preserve context
     const state = encodeURIComponent(encrypt(JSON.stringify(stateObj)));
     
-    const clientKey = process.env.DROPBOX_APP_KEY || "mock_client_key";
-    const redirectUri = process.env.DROPBOX_REDIRECT_URI || "http://localhost:5000/auth/dropbox/callback";
+    const { appKey: clientKey, redirectUri } = getDropboxConfig();
 
     const authorizeUrl = `https://www.dropbox.com/oauth2/authorize?client_id=${clientKey}&response_type=code&token_access_type=offline&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
     
@@ -134,12 +157,12 @@ export const handleCallback = async (req, res, next) => {
     const { mode, uid: providedUid, origin: providedOrigin } = stateObj;
 
     // Exchange the Auth Code for tokens
-    const redirectUri = process.env.DROPBOX_REDIRECT_URI || "http://localhost:5000/auth/dropbox/callback";
+    const { appKey, appSecret, redirectUri } = getDropboxConfig();
     const params = new URLSearchParams();
     params.append("code", code);
     params.append("grant_type", "authorization_code");
-    params.append("client_id", process.env.DROPBOX_APP_KEY || "mock_key");
-    params.append("client_secret", process.env.DROPBOX_APP_SECRET || "mock_secret");
+    params.append("client_id", appKey);
+    params.append("client_secret", appSecret);
     params.append("redirect_uri", redirectUri);
 
     const tokenResponse = await axios.post("https://api.dropboxapi.com/oauth2/token", params, {
@@ -176,60 +199,199 @@ export const handleCallback = async (req, res, next) => {
       linkedAt: new Date().toLocaleDateString(),
     };
 
-    let targetUid = providedUid;
-    let customToken = null;
+    let targetUid = providedUid || "local_user";
 
-    if (mode === "login") {
-      // Direct Dropbox SSO: lookup/create Firebase Auth user based on Dropbox email
-      if (auth) {
-        try {
-          const userRecord = await auth.getUserByEmail(account.email);
-          targetUid = userRecord.uid;
-          console.log(`Found existing Firebase User for Dropbox email ${account.email}: ${targetUid}`);
-        } catch (err) {
-          if (err.code === "auth/user-not-found") {
-            const newUser = await auth.createUser({
-              email: account.email,
-              displayName: account.name.display_name,
-              emailVerified: true
-            });
-            targetUid = newUser.uid;
-            console.log(`Created new Firebase User for Dropbox email ${account.email}: ${targetUid}`);
-          } else {
-            throw err;
-          }
-        }
-        // Generate Firebase custom token for this user
-        customToken = await auth.createCustomToken(targetUid);
-      } else {
-        // Fallback mock tokens in development without Firebase keys
-        targetUid = "mock_user_123";
-        customToken = "mock_firebase_custom_token";
-        console.warn("Bypassed Firebase lookup since Firebase Admin SDK is not configured.");
+    // If mode is login, find or create the user in SQLite and issue session token
+    let sessionToken = null;
+    let authUser = null;
+    if (mode === "login" || !providedUid) {
+      let user = sqliteDb.prepare("SELECT * FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))").get(account.email);
+      if (!user) {
+        const uid = generateId();
+        sqliteDb.prepare(`
+          INSERT INTO users (uid, name, email, password_hash, role, status, organization, permissions)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          uid,
+          account.name.display_name || "Surveyor",
+          account.email.toLowerCase().trim(),
+          hashPassword("dropbox-sso-" + Date.now()),
+          "Senior RICS Chartered Surveyor",
+          "Active",
+          "InspectSafe UK Ltd",
+          JSON.stringify(["view_reports", "export_pdf", "open_word"])
+        );
+        user = sqliteDb.prepare("SELECT * FROM users WHERE uid = ?").get(uid);
       }
+      targetUid = user.uid;
+      sessionToken = createSessionToken(user.uid);
+      authUser = {
+        uid: user.uid,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        organization: user.organization || "InspectSafe UK Ltd",
+        permissions: JSON.parse(user.permissions || "[]")
+      };
+
+      // Store in memory for the desktop app to poll and retrieve
+      latestDropboxLogin = {
+        token: sessionToken,
+        user: authUser,
+        timestamp: Date.now()
+      };
+      console.log(`Dropbox login successful for: ${user.email} (token issued)`);
     }
 
-    // Save Dropbox credentials to connection document
-    if (db) {
-      await db.collection("users").doc(targetUid).collection("connections").doc("dropbox").set(connectionData);
-      console.log(`Saved Dropbox connection in Firestore for uid: ${targetUid}`);
-    } else {
-      mockConnectionsDb[targetUid] = connectionData;
-      console.warn(`Saved Dropbox connection in-memory for uid (No Firestore): ${targetUid}`);
-    }
+    // Save Dropbox credentials to SQLite
+    sqliteDb.prepare(`
+      INSERT INTO dropbox_connections (uid, refresh_token, account_id, email, name, root_namespace, linked_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(uid) DO UPDATE SET 
+        refresh_token = excluded.refresh_token,
+        account_id = excluded.account_id,
+        email = excluded.email,
+        name = excluded.name,
+        root_namespace = excluded.root_namespace,
+        linked_at = excluded.linked_at
+    `).run(
+      targetUid,
+      connectionData.refreshToken,
+      connectionData.accountId,
+      connectionData.email,
+      connectionData.name,
+      connectionData.rootNamespace,
+      connectionData.linkedAt
+    );
+    console.log(`Saved Dropbox connection in SQLite for uid: ${targetUid}`);
 
-    const frontendUrl = providedOrigin || process.env.FRONTEND_URL || "http://localhost:5173";
-
-    // Redirect user back to frontend
-    if (mode === "login" && customToken) {
-      res.redirect(`${frontendUrl.replace(/\/$/, "")}/?firebase_token=${customToken}`);
-    } else {
-      res.redirect(`${frontendUrl.replace(/\/$/, "")}/?dropbox=success`);
-    }
+    // Render beautiful success page in the user's browser
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    return res.send(`
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>InspectSafe - Dropbox Authentication Successful</title>
+        <style>
+          body {
+            margin: 0;
+            padding: 20px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background: #09090b;
+            color: #f4f4f5;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            box-sizing: border-box;
+          }
+          .card {
+            background: #16161a;
+            border: 1px solid #27272a;
+            padding: 44px 36px;
+            border-radius: 28px;
+            text-align: center;
+            max-width: 440px;
+            width: 100%;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.7);
+          }
+          .badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 64px;
+            height: 64px;
+            background: #0061FE;
+            border-radius: 20px;
+            margin-bottom: 24px;
+            box-shadow: 0 10px 25px rgba(0, 97, 254, 0.35);
+          }
+          h1 {
+            font-size: 22px;
+            font-weight: 700;
+            margin: 0 0 10px;
+            letter-spacing: -0.02em;
+          }
+          p {
+            color: #a1a1aa;
+            font-size: 13px;
+            line-height: 1.6;
+            margin: 0 0 24px;
+          }
+          .user-pill {
+            background: #202024;
+            border: 1px solid #2e2e33;
+            padding: 8px 16px;
+            border-radius: 12px;
+            display: inline-block;
+            margin-bottom: 24px;
+            font-size: 12px;
+            color: #38bdf8;
+            font-weight: 600;
+          }
+          .btn {
+            display: block;
+            width: 100%;
+            background: #0061FE;
+            color: #fff;
+            font-weight: 600;
+            font-size: 13px;
+            padding: 13px 20px;
+            border-radius: 14px;
+            text-decoration: none;
+            border: none;
+            cursor: pointer;
+            box-sizing: border-box;
+            transition: background 0.15s;
+          }
+          .btn:hover { background: #0052d9; }
+          .hint {
+            margin-top: 18px;
+            font-size: 11px;
+            color: #71717a;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <div class="badge">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 6L9 17l-5-5"/>
+            </svg>
+          </div>
+          <h1>Signed in with Dropbox!</h1>
+          <p>Authentication complete. Your session has been created and synced with the desktop application.</p>
+          <div class="user-pill">${account.name.display_name} (${account.email})</div>
+          <button class="btn" onclick="window.close()">Return to InspectSafe App</button>
+          <div class="hint">This browser tab will close automatically in a moment...</div>
+        </div>
+        <script>
+          setTimeout(function() {
+            try { window.close(); } catch(e) {}
+          }, 2500);
+        </script>
+      </body>
+      </html>
+    `);
   } catch (error) {
     console.error("Dropbox callback failed:", error.response?.data || error);
     res.status(500).send("Dropbox Authorization Failed.");
   }
+};
+
+/**
+ * Polling endpoint for desktop app to pick up completed browser login
+ * GET /api/dropbox/latest-login
+ */
+export const getLatestLogin = (req, res) => {
+  if (latestDropboxLogin && (Date.now() - latestDropboxLogin.timestamp < 120000)) {
+    const data = { ...latestDropboxLogin };
+    latestDropboxLogin = null; // consume once
+    return res.json({ authenticated: true, token: data.token, user: data.user });
+  }
+  return res.json({ authenticated: false });
 };
 
 /**
@@ -239,26 +401,17 @@ export const handleCallback = async (req, res, next) => {
 export const getCurrentConnection = async (req, res, next) => {
   try {
     const uid = req.user.uid;
-    let docData = null;
+    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
 
-    if (db) {
-      const doc = await db.collection("users").doc(uid).collection("connections").doc("dropbox").get();
-      if (doc.exists) {
-        docData = doc.data();
-      }
-    } else {
-      docData = mockConnectionsDb[uid];
-    }
-
-    if (!docData) {
+    if (!row) {
       return res.json({ connected: false });
     }
 
     res.json({
       connected: true,
-      name: docData.name,
-      email: docData.email,
-      linkedAt: docData.linkedAt,
+      name: row.name,
+      email: row.email,
+      linkedAt: row.linked_at,
     });
   } catch (error) {
     next(error);
@@ -287,22 +440,14 @@ export const listFiles = async (req, res, next) => {
       }
     }
 
-    let docData = null;
-    if (db) {
-      const doc = await db.collection("users").doc(uid).collection("connections").doc("dropbox").get();
-      if (doc.exists) {
-        docData = doc.data();
-      }
-    } else {
-      docData = mockConnectionsDb[uid];
-    }
+    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
 
-    if (!docData) {
+    if (!row) {
       return res.status(401).json({ error: "Dropbox account is not connected." });
     }
 
     // Decrypt the refresh token
-    const refreshToken = decrypt(docData.refreshToken);
+    const refreshToken = decrypt(row.refresh_token);
     
     // Acquire temporary access token
     const accessToken = await getAccessToken(refreshToken);
@@ -312,10 +457,10 @@ export const listFiles = async (req, res, next) => {
       "Content-Type": "application/json"
     };
 
-    if (docData.rootNamespace) {
+    if (row.root_namespace) {
       headers["Dropbox-API-Path-Root"] = JSON.stringify({
         ".tag": "root",
-        root: docData.rootNamespace,
+        root: row.root_namespace,
       });
     }
 
@@ -369,20 +514,9 @@ export const listFiles = async (req, res, next) => {
 export const disconnect = async (req, res, next) => {
   try {
     const uid = req.user.uid;
-    let disconnected = false;
-
-    if (db) {
-      await db.collection("users").doc(uid).collection("connections").doc("dropbox").delete();
-      disconnected = true;
-    } else {
-      if (mockConnectionsDb[uid]) {
-        delete mockConnectionsDb[uid];
-        disconnected = true;
-      }
-    }
-
+    sqliteDb.prepare("DELETE FROM dropbox_connections WHERE uid = ?").run(uid);
     res.json({
-      success: disconnected,
+      success: true,
       message: "Dropbox connection removed successfully.",
     });
   } catch (error) {
@@ -403,22 +537,14 @@ export const viewFile = async (req, res, next) => {
       return res.status(400).json({ error: "Missing required query parameter: path" });
     }
 
-    let docData = null;
-    if (db) {
-      const doc = await db.collection("users").doc(uid).collection("connections").doc("dropbox").get();
-      if (doc.exists) {
-        docData = doc.data();
-      }
-    } else {
-      docData = mockConnectionsDb[uid];
-    }
+    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
 
-    if (!docData) {
+    if (!row) {
       return res.status(401).json({ error: "Dropbox account is not connected." });
     }
 
     // Decrypt the refresh token
-    const refreshToken = decrypt(docData.refreshToken);
+    const refreshToken = decrypt(row.refresh_token);
     
     // Acquire temporary access token
     const accessToken = await getAccessToken(refreshToken);
@@ -428,10 +554,10 @@ export const viewFile = async (req, res, next) => {
       "Content-Type": "application/json"
     };
 
-    if (docData.rootNamespace) {
+    if (row.root_namespace) {
       headers["Dropbox-API-Path-Root"] = JSON.stringify({
         ".tag": "root",
-        root: docData.rootNamespace,
+        root: row.root_namespace,
       });
     }
 
@@ -474,21 +600,13 @@ export const getThumbnail = async (req, res, next) => {
       return res.send(cachedBuffer);
     }
 
-    let docData = null;
-    if (db) {
-      const doc = await db.collection("users").doc(uid).collection("connections").doc("dropbox").get();
-      if (doc.exists) {
-        docData = doc.data();
-      }
-    } else {
-      docData = mockConnectionsDb[uid];
-    }
+    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
 
-    if (!docData) {
+    if (!row) {
       return res.status(401).json({ error: "Dropbox account is not connected." });
     }
 
-    const refreshToken = decrypt(docData.refreshToken);
+    const refreshToken = decrypt(row.refresh_token);
     const accessToken = await getAccessToken(refreshToken);
 
     const headers = {
@@ -504,10 +622,10 @@ export const getThumbnail = async (req, res, next) => {
       })
     };
 
-    if (docData.rootNamespace) {
+    if (row.root_namespace) {
       headers["Dropbox-API-Path-Root"] = JSON.stringify({
         ".tag": "root",
-        root: docData.rootNamespace
+        root: row.root_namespace
       });
     }
 

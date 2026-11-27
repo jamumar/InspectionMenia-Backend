@@ -1,7 +1,5 @@
 import axios from "axios";
-import { mockChatHistory, mockPromptResponses } from "../models/mockData.js";
-
-let chatHistory = [...mockChatHistory];
+import { sqliteDb, generateId, getSetting } from "../config/sqliteDb.js";
 
 // Helper to query Claude with automatic downgrade fallback if model is not found/authorized
 async function callClaudeWithFallback(payload, apiKey) {
@@ -22,7 +20,6 @@ async function callClaudeWithFallback(payload, apiKey) {
     return response;
   } catch (err) {
     const errType = err.response?.data?.error?.type;
-    const errMsg = err.response?.data?.error?.message;
     
     if (errType === "not_found_error" && model === "claude-sonnet-5") {
       console.warn(`Model ${model} not found/authorized. Retrying request using claude-sonnet-4-6...`);
@@ -47,21 +44,52 @@ async function callClaudeWithFallback(payload, apiKey) {
   }
 }
 
+// Get AI API key from local settings (admin-configured)
+function getAIApiKey() {
+  // Priority: 1. Admin-configured key in SQLite, 2. Environment variable
+  const storedKey = getSetting("anthropic_api_key");
+  if (storedKey && storedKey !== "your_anthropic_api_key_here" && !storedKey.includes("your_")) {
+    return storedKey;
+  }
+  const envKey = process.env.ANTHROPIC_API_KEY;
+  if (envKey && envKey !== "your_anthropic_api_key_here" && !envKey.includes("your_")) {
+    return envKey;
+  }
+  return null;
+}
+
+// Mock prompt responses for offline/fallback mode
+const mockPromptResponses = {
+  "rewrite professionally": "The external wall structure displays localized moisture penetration along the north-facing gable elevation, indicative of failed pointing mortar joints at approximately 1.2m above DPC level. Recommend engaging a qualified contractor for repointing works.",
+  "shorten response": "Moisture damage detected on north wall. Repointing required. Engage qualified contractor.",
+  "explain defect": "The observed deterioration pattern suggests prolonged water ingress through compromised mortar joints, which is common in exposed brick masonry constructions over 30 years old. The porous mortar allows rainwater to saturate the wall core.",
+  "improve recommendation": "Immediate remedial action is recommended: (1) Engage a specialist masonry contractor to rake out and repoint all deteriorated mortar joints using a compatible lime-based mortar mix. (2) Apply a breathable silicone-based water repellent treatment to the affected elevation. (3) Monitor for 6 months post-repair."
+};
+
 /**
- * @desc    Get chat logs
+ * @desc    Get chat logs for the current user
  * @route   GET /api/chat
- * @access  Public
+ * @access  Private
  */
 export const getChatHistory = (req, res) => {
-  res.json(chatHistory);
+  const userId = req.user.uid;
+  const rows = sqliteDb.prepare("SELECT * FROM chat_history WHERE user_id = ? ORDER BY created_at ASC").all(userId);
+  const history = rows.map(row => ({
+    id: row.id,
+    sender: row.sender,
+    text: row.text,
+    timestamp: row.timestamp
+  }));
+  res.json(history);
 };
 
 /**
  * @desc    Send user message and receive AI reply using Claude API
  * @route   POST /api/chat
- * @access  Public
+ * @access  Private
  */
 export const sendChatMessage = async (req, res) => {
+  const userId = req.user.uid;
   const { message, history, reportContext } = req.body;
 
   if (!message) {
@@ -75,11 +103,13 @@ export const sendChatMessage = async (req, res) => {
     timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   };
 
-  chatHistory.push(userMsg);
+  // Save user message to local database
+  sqliteDb.prepare("INSERT INTO chat_history (id, user_id, sender, text, timestamp) VALUES (?, ?, ?, ?, ?)")
+    .run(userMsg.id, userId, "user", message, userMsg.timestamp);
 
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey || apiKey === "your_anthropic_api_key_here" || apiKey.includes("your_")) {
-    console.warn("ANTHROPIC_API_KEY is not set or placeholder. Falling back to keyword-matched mock reply.");
+  const apiKey = getAIApiKey();
+  if (!apiKey) {
+    console.warn("AI API Key is not configured. Falling back to keyword-matched mock reply.");
     
     // Keyword match fallback
     const normalized = message.toLowerCase().trim();
@@ -101,7 +131,9 @@ export const sendChatMessage = async (req, res) => {
       text: replyText,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
-    chatHistory.push(aiMsg);
+
+    sqliteDb.prepare("INSERT INTO chat_history (id, user_id, sender, text, timestamp) VALUES (?, ?, ?, ?, ?)")
+      .run(aiMsg.id, userId, "assistant", replyText, aiMsg.timestamp);
 
     return res.status(201).json({
       userMessage: userMsg,
@@ -167,7 +199,8 @@ The draft fields in this section are currently:
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
 
-    chatHistory.push(aiMsg);
+    sqliteDb.prepare("INSERT INTO chat_history (id, user_id, sender, text, timestamp) VALUES (?, ?, ?, ?, ?)")
+      .run(aiMsg.id, userId, "assistant", replyText, aiMsg.timestamp);
 
     return res.status(201).json({
       userMessage: userMsg,
@@ -196,7 +229,9 @@ The draft fields in this section are currently:
       text: replyText,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
-    chatHistory.push(aiMsg);
+
+    sqliteDb.prepare("INSERT INTO chat_history (id, user_id, sender, text, timestamp) VALUES (?, ?, ?, ?, ?)")
+      .run(aiMsg.id, userId, "assistant", replyText, aiMsg.timestamp);
 
     return res.status(201).json({
       userMessage: userMsg,
@@ -208,7 +243,7 @@ The draft fields in this section are currently:
 /**
  * @desc    AI section content generation using Claude Vision/API
  * @route   POST /api/chat/generate-section
- * @access  Public
+ * @access  Private
  */
 export const generateSectionContent = async (req, res) => {
   const { sectionId, title, images } = req.body;
@@ -217,36 +252,10 @@ export const generateSectionContent = async (req, res) => {
     return res.status(400).json({ error: "sectionId is required" });
   }
 
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey || apiKey === "your_anthropic_api_key_here" || apiKey.includes("your_")) {
-    console.warn("ANTHROPIC_API_KEY is not set or placeholder. Falling back to high-quality mock data.");
-    
-    // Generate customized mock fields based on the section title/ID
-    let element = `Standard element relating to ${title || sectionId}`;
-    let defect = `AI-Detected wear and degradation within the ${title || sectionId} assembly. Plaster crack patterns indicate mild loading stress.`;
-    let remedial = `Instruct a specialized building contractor to inspect the structural details of the ${title || sectionId} and repair localized defects.`;
-    let consequences = `Continued deterioration of ${title || sectionId} will lead to moisture penetration and timber rot inside the sub-frame.`;
-
-    if (sectionId === "E1") {
-      element = "Concrete interlocking roof tiles";
-      defect = "Several concrete interlocking tiles along the south-facing elevation exhibit cracking and displacement. Additionally, ridge tiles display evidence of mortar deterioration, with visible gaps at junction points.";
-      remedial = "A qualified roofing contractor should be engaged to replace cracked tiles and re-bed the ridge tiles.";
-      consequences = "If left unrepaired, water ingress will occur, causing rot to structural roof timbers and damage to interior ceilings.";
-    } else if (sectionId === "E2") {
-      element = "Timber roof joists and support rafter assembly";
-      defect = "Localized water dampness staining observed on structural timber rafters adjacent to the chimney stack, though no live timber rot is currently apparent.";
-      remedial = "Rake out damp areas, seal the leakage source from the roof covering, and apply wood preservative treatments.";
-      consequences = "Unchecked water entry will lead to structural rot, rafters deflection, and eventual ceiling collapse.";
-    } else if (sectionId === "F3") {
-      element = "Interior dry-lined brick partition walls";
-      defect = "Fine diagonal hairline cracking noted in the plasterwork finish above the kitchen entrance frame, measuring approximately 1.5mm in width.";
-      remedial = "Monitor the cracks over 6 months; rake out plaster, apply reinforced scrim tape, and skim plaster flush before re-decorating.";
-      consequences = "Cosmetic finishes will remain unsightly and crumbly, though no structural stability issues are indicated.";
-    }
-
-    return res.json({
-      fields: { element, defect, remedial, consequences }
-    });
+  const apiKey = getAIApiKey();
+  if (!apiKey) {
+    console.warn("AI API Key is not configured. Falling back to high-quality mock data.");
+    return res.json({ fields: generateMockFields(sectionId, title) });
   }
 
   try {
@@ -326,31 +335,33 @@ You must respond with ONLY a valid, raw JSON object with the following keys, con
 
   } catch (apiError) {
     console.error("Claude API call failed. Falling back to mock template data:", apiError.response?.data || apiError.message);
-    
-    let element = `Standard element relating to ${title || sectionId}`;
-    let defect = `AI-Detected wear and degradation within the ${title || sectionId} assembly. Plaster crack patterns indicate mild loading stress.`;
-    let remedial = `Instruct a specialized building contractor to inspect the structural details of the ${title || sectionId} and repair localized defects.`;
-    let consequences = `Continued deterioration of ${title || sectionId} will lead to moisture penetration and timber rot inside the sub-frame.`;
-
-    if (sectionId === "E1") {
-      element = "Concrete interlocking roof tiles";
-      defect = "Several concrete interlocking tiles along the south-facing elevation exhibit cracking and displacement. Additionally, ridge tiles display evidence of mortar deterioration, with visible gaps at junction points.";
-      remedial = "A qualified roofing contractor should be engaged to replace cracked tiles and re-bed the ridge tiles.";
-      consequences = "If left unrepaired, water ingress will occur, causing rot to structural roof timbers and damage to interior ceilings.";
-    } else if (sectionId === "E2") {
-      element = "Timber roof joists and support rafter assembly";
-      defect = "Localized water dampness staining observed on structural timber rafters adjacent to the chimney stack, though no live timber rot is currently apparent.";
-      remedial = "Rake out damp areas, seal the leakage source from the roof covering, and apply wood preservative treatments.";
-      consequences = "Unchecked water entry will lead to structural rot, rafters deflection, and eventual ceiling collapse.";
-    } else if (sectionId === "F3") {
-      element = "Interior dry-lined brick partition walls";
-      defect = "Fine diagonal hairline cracking noted in the plasterwork finish above the kitchen entrance frame, measuring approximately 1.5mm in width.";
-      remedial = "Monitor the cracks over 6 months; rake out plaster, apply reinforced scrim tape, and skim plaster flush before re-decorating.";
-      consequences = "Cosmetic finishes will remain unsightly and crumbly, though no structural stability issues are indicated.";
-    }
-
-    return res.json({
-      fields: { element, defect, remedial, consequences }
-    });
+    return res.json({ fields: generateMockFields(sectionId, title) });
   }
 };
+
+// Generate customized mock fields based on the section title/ID
+function generateMockFields(sectionId, title) {
+  let element = `Standard element relating to ${title || sectionId}`;
+  let defect = `AI-Detected wear and degradation within the ${title || sectionId} assembly. Plaster crack patterns indicate mild loading stress.`;
+  let remedial = `Instruct a specialized building contractor to inspect the structural details of the ${title || sectionId} and repair localized defects.`;
+  let consequences = `Continued deterioration of ${title || sectionId} will lead to moisture penetration and timber rot inside the sub-frame.`;
+
+  if (sectionId === "E1") {
+    element = "Concrete interlocking roof tiles";
+    defect = "Several concrete interlocking tiles along the south-facing elevation exhibit cracking and displacement. Additionally, ridge tiles display evidence of mortar deterioration, with visible gaps at junction points.";
+    remedial = "A qualified roofing contractor should be engaged to replace cracked tiles and re-bed the ridge tiles.";
+    consequences = "If left unrepaired, water ingress will occur, causing rot to structural roof timbers and damage to interior ceilings.";
+  } else if (sectionId === "E2") {
+    element = "Timber roof joists and support rafter assembly";
+    defect = "Localized water dampness staining observed on structural timber rafters adjacent to the chimney stack, though no live timber rot is currently apparent.";
+    remedial = "Rake out damp areas, seal the leakage source from the roof covering, and apply wood preservative treatments.";
+    consequences = "Unchecked water entry will lead to structural rot, rafters deflection, and eventual ceiling collapse.";
+  } else if (sectionId === "F3") {
+    element = "Interior dry-lined brick partition walls";
+    defect = "Fine diagonal hairline cracking noted in the plasterwork finish above the kitchen entrance frame, measuring approximately 1.5mm in width.";
+    remedial = "Monitor the cracks over 6 months; rake out plaster, apply reinforced scrim tape, and skim plaster flush before re-decorating.";
+    consequences = "Cosmetic finishes will remain unsightly and crumbly, though no structural stability issues are indicated.";
+  }
+
+  return { element, defect, remedial, consequences };
+}

@@ -4,3 +4,8 @@ local.env
 config/firebase-service-account.json
 .DS_Store
 *.log
+server-dist/
+data/
+*.db
+*.db-wal
+*.db-shm

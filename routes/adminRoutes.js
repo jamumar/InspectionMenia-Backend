@@ -7,7 +7,9 @@ import {
   updateUserPassword,
   deleteUser,
   getPasswordRequests,
-  resolvePasswordRequest
+  resolvePasswordRequest,
+  getAdminSettings,
+  updateAdminSettings
 } from "../controllers/adminController.js";
 
 const router = express.Router();
@@ -26,5 +28,9 @@ router.delete("/users/:uid", deleteUser);
 // Password requests management routes
 router.get("/password-requests", getPasswordRequests);
 router.post("/password-requests/resolve", resolvePasswordRequest);
+
+// Settings routes (Resend API key, AI key, etc.)
+router.get("/settings", getAdminSettings);
+router.post("/settings", updateAdminSettings);
 
 export default router;
