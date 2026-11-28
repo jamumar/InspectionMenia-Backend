@@ -81,6 +81,23 @@ const getDropboxConfig = () => {
   return { appKey, appSecret, redirectUri };
 };
 
+// Helper: Retrieve active Dropbox connection (by user UID, or practice-wide default, or latest connected)
+export const getDropboxConnectionForUser = (uid) => {
+  try {
+    if (uid) {
+      const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
+      if (row && row.refresh_token) return row;
+    }
+    const defaultRow = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = 'practice_default'").get();
+    if (defaultRow && defaultRow.refresh_token) return defaultRow;
+
+    return sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE refresh_token IS NOT NULL ORDER BY rowid DESC LIMIT 1").get();
+  } catch (e) {
+    console.error("Error looking up Dropbox connection:", e);
+    return null;
+  }
+};
+
 // Helper: Swap refresh token for access token
 const getAccessToken = async (refreshToken) => {
   const { appKey, appSecret } = getDropboxConfig();
@@ -199,7 +216,7 @@ export const handleCallback = async (req, res, next) => {
       linkedAt: new Date().toLocaleDateString(),
     };
 
-    let targetUid = providedUid || "local_user";
+    let targetUid = providedUid || null;
 
     // If mode is login, find or create the user in SQLite and issue session token
     let sessionToken = null;
@@ -241,29 +258,50 @@ export const handleCallback = async (req, res, next) => {
         timestamp: Date.now()
       };
       console.log(`Dropbox login successful for: ${user.email} (token issued)`);
+    } else {
+      // mode === 'link': verify if user exists or fallback gracefully
+      const existingUser = sqliteDb.prepare("SELECT uid FROM users WHERE uid = ?").get(providedUid);
+      if (existingUser) {
+        targetUid = existingUser.uid;
+      } else {
+        const userByEmail = sqliteDb.prepare("SELECT uid FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))").get(account.email);
+        if (userByEmail) {
+          targetUid = userByEmail.uid;
+        } else {
+          const fallbackUser = sqliteDb.prepare("SELECT uid FROM users ORDER BY CASE WHEN role = 'Admin' THEN 1 ELSE 2 END, rowid ASC LIMIT 1").get();
+          targetUid = fallbackUser ? fallbackUser.uid : (providedUid || "practice_default");
+        }
+      }
     }
 
-    // Save Dropbox credentials to SQLite
-    sqliteDb.prepare(`
-      INSERT INTO dropbox_connections (uid, refresh_token, account_id, email, name, root_namespace, linked_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(uid) DO UPDATE SET 
-        refresh_token = excluded.refresh_token,
-        account_id = excluded.account_id,
-        email = excluded.email,
-        name = excluded.name,
-        root_namespace = excluded.root_namespace,
-        linked_at = excluded.linked_at
-    `).run(
-      targetUid,
-      connectionData.refreshToken,
-      connectionData.accountId,
-      connectionData.email,
-      connectionData.name,
-      connectionData.rootNamespace,
-      connectionData.linkedAt
-    );
-    console.log(`Saved Dropbox connection in SQLite for uid: ${targetUid}`);
+    // Save Dropbox credentials to SQLite (both for targetUid and for practice_default firm-wide access)
+    const saveConnectionRow = (uidKey) => {
+      sqliteDb.prepare(`
+        INSERT INTO dropbox_connections (uid, refresh_token, account_id, email, name, root_namespace, linked_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(uid) DO UPDATE SET 
+          refresh_token = excluded.refresh_token,
+          account_id = excluded.account_id,
+          email = excluded.email,
+          name = excluded.name,
+          root_namespace = excluded.root_namespace,
+          linked_at = excluded.linked_at
+      `).run(
+        uidKey,
+        connectionData.refreshToken,
+        connectionData.accountId,
+        connectionData.email,
+        connectionData.name,
+        connectionData.rootNamespace,
+        connectionData.linkedAt
+      );
+    };
+
+    if (targetUid) {
+      saveConnectionRow(targetUid);
+    }
+    saveConnectionRow("practice_default");
+    console.log(`Saved Dropbox connection in SQLite for uid: ${targetUid} and practice_default`);
 
     // Render beautiful success page in the user's browser
     res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -400,8 +438,8 @@ export const getLatestLogin = (req, res) => {
  */
 export const getCurrentConnection = async (req, res, next) => {
   try {
-    const uid = req.user.uid;
-    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
+    const uid = req.user?.uid;
+    const row = getDropboxConnectionForUser(uid);
 
     if (!row) {
       return res.json({ connected: false });
@@ -424,12 +462,12 @@ export const getCurrentConnection = async (req, res, next) => {
  */
 export const listFiles = async (req, res, next) => {
   try {
-    const uid = req.user.uid;
+    const uid = req.user?.uid;
     const path = req.query.path || ""; // Default is root directory
     const cursor = req.query.cursor || "";
     
     cleanExpiredCache();
-    const cacheKey = `${uid}:${path}:${cursor}`;
+    const cacheKey = `${uid || "practice"}:${path}:${cursor}`;
 
     // Read cache only for initial listings without pagination cursor
     if (!cursor && directoryCache.has(cacheKey)) {
@@ -440,7 +478,7 @@ export const listFiles = async (req, res, next) => {
       }
     }
 
-    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
+    const row = getDropboxConnectionForUser(uid);
 
     if (!row) {
       return res.status(401).json({ error: "Dropbox account is not connected." });
@@ -513,8 +551,13 @@ export const listFiles = async (req, res, next) => {
  */
 export const disconnect = async (req, res, next) => {
   try {
-    const uid = req.user.uid;
-    sqliteDb.prepare("DELETE FROM dropbox_connections WHERE uid = ?").run(uid);
+    const uid = req.user?.uid;
+    if (uid) {
+      sqliteDb.prepare("DELETE FROM dropbox_connections WHERE uid = ?").run(uid);
+    }
+    sqliteDb.prepare("DELETE FROM dropbox_connections WHERE uid = 'practice_default'").run();
+    directoryCache.clear();
+    thumbnailCache.clear();
     res.json({
       success: true,
       message: "Dropbox connection removed successfully.",
@@ -530,14 +573,14 @@ export const disconnect = async (req, res, next) => {
  */
 export const viewFile = async (req, res, next) => {
   try {
-    const uid = req.user.uid;
+    const uid = req.user?.uid;
     const { path: filePath } = req.query;
 
     if (!filePath) {
       return res.status(400).json({ error: "Missing required query parameter: path" });
     }
 
-    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
+    const row = getDropboxConnectionForUser(uid);
 
     if (!row) {
       return res.status(401).json({ error: "Dropbox account is not connected." });
@@ -584,14 +627,14 @@ export const viewFile = async (req, res, next) => {
  */
 export const getThumbnail = async (req, res, next) => {
   try {
-    const uid = req.user.uid;
+    const uid = req.user?.uid;
     const { path: filePath } = req.query;
 
     if (!filePath) {
       return res.status(400).json({ error: "Missing required query parameter: path" });
     }
 
-    const thumbnailCacheKey = `${uid}:${filePath}`;
+    const thumbnailCacheKey = `${uid || "practice"}:${filePath}`;
     if (thumbnailCache.has(thumbnailCacheKey)) {
       console.log(`Serving cached thumbnail binary for: ${filePath}`);
       const cachedBuffer = thumbnailCache.get(thumbnailCacheKey);
@@ -600,7 +643,7 @@ export const getThumbnail = async (req, res, next) => {
       return res.send(cachedBuffer);
     }
 
-    const row = sqliteDb.prepare("SELECT * FROM dropbox_connections WHERE uid = ?").get(uid);
+    const row = getDropboxConnectionForUser(uid);
 
     if (!row) {
       return res.status(401).json({ error: "Dropbox account is not connected." });

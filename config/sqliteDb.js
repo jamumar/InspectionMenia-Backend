@@ -130,10 +130,35 @@ sqliteDb.exec(`
     email TEXT,
     name TEXT,
     root_namespace TEXT,
-    linked_at TEXT,
-    FOREIGN KEY (uid) REFERENCES users(uid) ON DELETE CASCADE
+    linked_at TEXT
   );
 `);
+
+// Safe migration: remove legacy FOREIGN KEY constraint on dropbox_connections if present
+try {
+  const tableRow = sqliteDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='dropbox_connections'").get();
+  if (tableRow && tableRow.sql && tableRow.sql.toUpperCase().includes("FOREIGN KEY")) {
+    sqliteDb.pragma("foreign_keys = OFF");
+    sqliteDb.exec(`
+      CREATE TABLE IF NOT EXISTS dropbox_connections_clean (
+        uid TEXT PRIMARY KEY,
+        refresh_token TEXT,
+        account_id TEXT,
+        email TEXT,
+        name TEXT,
+        root_namespace TEXT,
+        linked_at TEXT
+      );
+      INSERT OR IGNORE INTO dropbox_connections_clean SELECT uid, refresh_token, account_id, email, name, root_namespace, linked_at FROM dropbox_connections;
+      DROP TABLE dropbox_connections;
+      ALTER TABLE dropbox_connections_clean RENAME TO dropbox_connections;
+    `);
+    sqliteDb.pragma("foreign_keys = ON");
+    console.log("[SQLite] Migrated dropbox_connections table to remove foreign key restriction.");
+  }
+} catch (migErr) {
+  console.warn("[SQLite] Migration check for dropbox_connections:", migErr.message);
+}
 
 // ─── Helper: Generate UUID ─────────────────────────────────────────
 
